@@ -1,0 +1,63 @@
+{
+  "name": "dsh-desktop",
+  "productName": "dsh ZCode IDE",
+  "version": "0.1.0",
+  "description": "Standalone desktop shell for DeepSeek Harness (dsh) — frameless native window with a ZCode-style dark IDE theme, window controls, and automatic dsh service management.",
+  "main": "main.js",
+  "license": "MIT",
+  "author": {
+    "name": "IroamClaw",
+    "url": "https://github.com/iroamclaw"
+  },
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder --win",
+    "dist:win": "electron-builder --win",
+    "dist:mac": "electron-builder --mac",
+    "dist:linux": "electron-builder --linux"
+  },
+  "devDependencies": {
+    "electron": "^43.4.0",
+    "electron-builder": "^26.15.3"
+  },
+  "build": {
+    "appId": "com.iroamclaw.dshdesktop",
+    "productName": "dsh ZCode IDE",
+    "asar": true,
+    "files": [
+      "main.js",
+      "preload.js",
+      "package.json"
+    ],
+    "directories": {
+      "output": "dist"
+    },
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "dsh ZCode IDE",
+      "deleteAppDataOnUninstall": false
+    },
+    "portable": {
+      "artifactName": "dsh-zcode-ide-${version}-portable.exe"
+    }
+  }
+}

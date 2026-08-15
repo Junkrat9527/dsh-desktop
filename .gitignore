@@ -1,0 +1,14 @@
+node_modules/
+dist/
+out/
+*.log
+
+# local debugging artifacts — never commit
+shots/
+sess.jsonl
+smoke.js
+smoke.log
+imgtx-req.json
+imgtx.log
+user-image.png
+app.log
