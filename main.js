@@ -448,6 +448,168 @@ function injectChrome(win) {
         restoreBubbles();
       } catch (e) { if (window.zide && window.zide.diag) window.zide.diag('observer setup failed: ' + (e && e.message)); }
 
+      /* ---- text-model image bridge ------------------------------------
+         Optional capability driven by the host zide-img plugin: when the
+         composer sends draft images and the host bridge is available
+         (GET /zide-img/bridge-config answers), the images are stored and
+         described, then replaced by the marker text so pure-text models can
+         receive them. Without the plugin (config 404) this script never
+         intercepts anything and dsh's native behavior (and its own error
+         messages) stays untouched. The same guard flag is used by the
+         plugin-injected copy, so only one copy ever runs. */
+      (function bridgeTap() {
+        if (window.__zideBridgeInstalled) return;
+        window.__zideBridgeInstalled = 1;
+        var PREFIX = '[用户发送的图片: ';
+        var cfg = null;
+        var skipNext = false;
+        var bridging = false;
+        function findTextarea() {
+          var els = document.querySelectorAll('textarea');
+          for (var i = 0; i < els.length; i++) {
+            var r = els[i].getBoundingClientRect();
+            if (r.width > 100 && r.bottom > window.innerHeight * 0.6) return els[i];
+          }
+          return null;
+        }
+        function isSendButton(el) {
+          if (!el || el.tagName !== 'BUTTON') return false;
+          var label = (el.getAttribute('aria-label') || '').trim();
+          return label.indexOf('发送') !== -1 || label.indexOf('Send') !== -1;
+        }
+        function findDraftImages() {
+          var ta = findTextarea();
+          if (!ta) return null;
+          var r = ta.getBoundingClientRect();
+          var out = [];
+          var all = document.querySelectorAll('img[src^="blob:"], img[src^="data:image/"]');
+          for (var i = 0; i < all.length; i++) {
+            var img = all[i];
+            var ir = img.getBoundingClientRect();
+            if (ir.width < 30 || ir.height < 30) continue;
+            if (ir.bottom > r.top + 2) continue;
+            if (ir.top < r.top - 500) continue;
+            var p = img.parentElement;
+            while (p && p !== document.body) {
+              var b = p.querySelector('button');
+              if (b) { out.push({ img: img, del: b }); break; }
+              p = p.parentElement;
+            }
+          }
+          return out.length ? out : null;
+        }
+        function blobToBase64(blob) {
+          return new Promise(function (resolve, reject) {
+            var fr = new FileReader();
+            fr.onload = function () { resolve(String(fr.result)); };
+            fr.onerror = reject;
+            fr.readAsDataURL(blob);
+          });
+        }
+        function sha256hex(buf) {
+          return crypto.subtle.digest('SHA-256', buf).then(function (h) {
+            return Array.prototype.map.call(new Uint8Array(h), function (b) { return ('0' + b.toString(16)).slice(-2); }).join('');
+          });
+        }
+        function postJson(url, body) {
+          return fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+            .then(function (r) { return r.ok ? r.json() : Promise.reject(new Error('http ' + r.status)); });
+        }
+        function currentModel() {
+          var btns = document.querySelectorAll('button[aria-label]');
+          for (var i = 0; i < btns.length; i++) {
+            var l = btns[i].getAttribute('aria-label') || '';
+            var m = /当前([^，,]+)/.exec(l);
+            if (m) return m[1];
+          }
+          return '';
+        }
+        function inBypass(model) {
+          if (!cfg || !cfg.bypassModels || !cfg.bypassModels.length) return false;
+          for (var i = 0; i < cfg.bypassModels.length; i++) {
+            if (model.indexOf(cfg.bypassModels[i]) !== -1) return true;
+          }
+          return false;
+        }
+        function setTextarea(ta, text) {
+          if (!ta) return;
+          var setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+          setter.call(ta, text);
+          ta.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        function clickSend() {
+          var btns = document.querySelectorAll('button');
+          for (var i = 0; i < btns.length; i++) {
+            if (isSendButton(btns[i])) { btns[i].click(); return; }
+          }
+        }
+        function handleSend(e) {
+          if (bridging || !cfg || cfg.enabled === false) return;
+          if (skipNext) { skipNext = false; return; }
+          var drafts = findDraftImages();
+          if (!drafts) return;
+          if (inBypass(currentModel())) return;
+          e.preventDefault();
+          e.stopPropagation();
+          if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+          bridging = true;
+          var ta = findTextarea();
+          var baseText = ta ? ta.value : '';
+          var jobs = drafts.map(function (d) {
+            return fetch(d.img.src).then(function (r) { return r.blob(); }).then(function (blob) {
+              return Promise.all([blobToBase64(blob), sha256hex(blob.arrayBuffer())]).then(function (pair) {
+                var b64 = pair[0], sha = pair[1];
+                return postJson('/zide-img/put', { image: b64 })
+                  .then(function (put) {
+                    if (!put || !put.sha256) throw new Error('put failed');
+                    return postJson('/zide-img/describe', { image: b64 })
+                      .then(function (desc) {
+                        var text = desc && desc.description ? desc.description : '（图片描述生成失败）';
+                        return { sha: put.sha256, text: text, img: d.img };
+                      });
+                  })
+                  .catch(function () { return { err: true, img: d.img }; });
+              });
+            }).catch(function () { return { err: true, img: d.img }; });
+          });
+          Promise.all(jobs).then(function (results) {
+            bridging = false;
+            var anyPutFailed = false;
+            var texts = [];
+            for (var i = 0; i < results.length; i++) {
+              if (results[i].err) { anyPutFailed = true; break; }
+              texts.push(PREFIX + results[i].sha + '] ' + results[i].text);
+            }
+            if (anyPutFailed) {
+              skipNext = true;
+              clickSend();
+              return;
+            }
+            for (var j = 0; j < results.length; j++) {
+              var p = results[j].img.parentElement;
+              while (p && p !== document.body) {
+                var b = p.querySelector('button');
+                if (b) { try { b.click(); } catch (e2) {} break; }
+                p = p.parentElement;
+              }
+            }
+            var newText = texts.join('\\n\\n');
+            setTextarea(ta, baseText ? baseText + '\\n\\n' + newText : newText);
+            skipNext = true;
+            setTimeout(clickSend, 120);
+          });
+        }
+        document.addEventListener('click', function (e) { if (isSendButton(e.target)) handleSend(e); }, true);
+        document.addEventListener('keydown', function (e) {
+          if (e.key !== 'Enter' || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
+          var ta = findTextarea();
+          if (!ta || document.activeElement !== ta) return;
+          handleSend(e);
+        }, true);
+        fetch('/zide-img/bridge-config').then(function (r) { return r.ok ? r.json() : null; })
+          .then(function (c) { cfg = c; }).catch(function () { cfg = null; });
+      })();
+
       /* ---- self test (protocol + bubble replacement) ---- */
       (function selfTest() {
         var say = function (s) {
