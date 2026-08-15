@@ -216,59 +216,8 @@ async function bootServer() {
 }
 
 // ---- ZCode theme + chrome injection ---------------------------------------
-const THEME_VARS = {
-  '--dsw-alias-bg-base': '#131519',
-  '--dsw-alias-bg-layer-1': '#1a1d22',
-  '--dsw-alias-bg-layer-2': '#21252b',
-  '--dsw-alias-bg-overlay': 'rgba(19, 21, 25, 0.92)',
-  '--dsw-alias-border-l1': '#2b2f37',
-  '--dsw-alias-border-l2': '#3a3f4a',
-  '--dsw-alias-brand-primary': '#4d7cfe',
-  '--dsw-alias-label-primary': '#e7e9ee',
-  '--dsw-alias-label-secondary': '#98a1b3',
-  '--dsw-alias-state-error-primary': '#f85149',
-  '--dsw-alias-state-success-primary': '#3fb950',
-  '--dsw-alias-state-warn-primary': '#d29922',
-  '--dsw-specific-sidebar-fill': '#16181d',
-}
-
-const THEME_FORCE_CSS = `
-  * {
-    --dsw-alias-bg-base: #131519 !important;
-    --dsw-alias-bg-layer-1: #1a1d22 !important;
-    --dsw-alias-bg-layer-2: #21252b !important;
-    --dsw-alias-bg-overlay: rgba(19, 21, 25, 0.92) !important;
-    --dsw-alias-border-l1: #2b2f37 !important;
-    --dsw-alias-border-l2: #3a3f4a !important;
-    --dsw-alias-brand-primary: #4d7cfe !important;
-    --dsw-alias-label-primary: #e7e9ee !important;
-    --dsw-alias-label-secondary: #98a1b3 !important;
-    --dsw-alias-state-error-primary: #f85149 !important;
-    --dsw-alias-state-success-primary: #3fb950 !important;
-    --dsw-alias-state-warn-primary: #d29922 !important;
-    --dsw-specific-sidebar-fill: #16181d !important;
-  }
-  /* sidebar action buttons (新会话) — dark base + hover highlight (UI review fix) */
-  [class*="sidebar"] button {
-    background: #21252b !important;
-    color: #e7e9ee !important;
-    border: 1px solid #3a3f4a !important;
-  }
-  [class*="sidebar"] button:hover {
-    background: #2b2f37 !important;
-  }
-  /* sidebar whale logo row — standalone icon, NO box (UI review fix) */
-  .hHd-Xa_logoRow, .hHd-Xa_logoRow button {
-    background: transparent !important;
-    border: none !important;
-    box-shadow: none !important;
-    color: #e7e9ee !important;
-  }
-  .hHd-Xa_logoRow button:hover {
-    background: transparent !important;
-    border: none !important;
-  }
-`
+// Theme: intentionally NO overrides — the app renders exactly like the web
+// version (dsh default dark theme). Only window chrome is injected below.
 
 const CHROME_CSS = `
   html, body { background-color: #131519 !important; }
@@ -290,12 +239,12 @@ const CHROME_CSS = `
   #zide-wincontrols { -webkit-app-region: no-drag; }
   [class*="sessionLogButton"] { margin-right: 88px !important; }
   #zide-wincontrols .winbtn {
-    width: 32px; height: 32px; border: 0.8px solid rgb(58, 63, 74); background: transparent;
-    color: #e7e9ee; border-radius: 8px;
+    width: 32px; height: 32px; border: 0.8px solid var(--zide-winbtn-border, rgb(58, 63, 74)); background: transparent;
+    color: var(--zide-winbtn-fg, #e7e9ee); border-radius: 8px;
     display: flex; align-items: center; justify-content: center; cursor: pointer;
     transition: background .12s ease, color .12s ease, border-color .12s ease;
   }
-  #zide-wincontrols .winbtn:hover { background: rgba(58, 63, 74, 0.35); color: #fff; border-color: rgb(74, 80, 96); }
+  #zide-wincontrols .winbtn:hover { background: var(--zide-winbtn-hover, rgba(58, 63, 74, 0.35)); color: var(--zide-winbtn-fg-hover, #fff); border-color: var(--zide-winbtn-border-hover, rgb(74, 80, 96)); }
   #zide-wincontrols .winbtn.close:hover { background: #e81123; color: #fff; border-color: #e81123; }
   @keyframes zide-blink { to { visibility: hidden; } }
 `
@@ -306,16 +255,38 @@ function injectChrome(win) {
   const svgRestore = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2.5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M5.5 5 V3.5 a1.5 1.5 0 0 1 1.5-1.5 h5.5 a1.5 1.5 0 0 1 1.5 1.5 V9 a1.5 1.5 0 0 1-1.5 1.5 H10.5"/></svg>'
   const svgClose = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><line x1="3.5" y1="3.5" x2="12.5" y2="12.5"/><line x1="12.5" y1="3.5" x2="3.5" y2="12.5"/></svg>'
 
-  const varsJs = Object.entries(THEME_VARS)
-    .map(([k, v]) => `root.style.setProperty(${JSON.stringify(k)}, ${JSON.stringify(v)})`)
-    .join('; ')
   const script = `
     (() => {
       const root = document.documentElement;
-      ${varsJs};
       const body = document.body;
       if (body) {
-        ${Object.entries(THEME_VARS).map(([k, v]) => `body.style.setProperty(${JSON.stringify(k)}, ${JSON.stringify(v)})`).join('; ')};
+        /* window-control colors follow the page theme: dark page -> light
+           icons, light page -> dark icons (keeps them visible in both) */
+        const adaptWinbtns = () => {
+          let lum = 255;
+          try {
+            // dsh's body bg may differ from the visible frame bg; walk up from
+            // a real point to find the first opaque background.
+            let el = document.elementFromPoint(Math.floor(window.innerWidth / 2), 80);
+            let bg = '';
+            while (el) {
+              bg = getComputedStyle(el).backgroundColor;
+              if (bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent') break;
+              bg = '';
+              el = el.parentElement;
+            }
+            const m = bg ? bg.match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)/) : null;
+            if (m) lum = (+m[1] * 299 + +m[2] * 587 + +m[3] * 114) / 1000;
+          } catch (e) {}
+          const dark = lum < 128;
+          root.style.setProperty('--zide-winbtn-fg', dark ? '#e7e9ee' : '#3f4753');
+          root.style.setProperty('--zide-winbtn-border', dark ? 'rgb(58, 63, 74)' : '#c9cdd6');
+          root.style.setProperty('--zide-winbtn-hover', dark ? 'rgba(58, 63, 74, 0.35)' : 'rgba(0, 0, 0, 0.08)');
+          root.style.setProperty('--zide-winbtn-fg-hover', dark ? '#fff' : '#1a1d22');
+          root.style.setProperty('--zide-winbtn-border-hover', dark ? 'rgb(74, 80, 96)' : '#aeb4c0');
+        };
+        adaptWinbtns();
+        setInterval(adaptWinbtns, 2000);
         /* invisible drag strip so the frameless window stays movable */
         if (!document.getElementById('zide-dragbar')) {
           const drag = document.createElement('div');
@@ -328,13 +299,6 @@ function injectChrome(win) {
         style.id = 'zide-skin';
         style.textContent = ${JSON.stringify(CHROME_CSS)};
         document.head.appendChild(style);
-      }
-      /* universal alias-token override: beats any non-important theme layer */
-      if (!document.getElementById('zide-skin-theme')) {
-        const themeStyle = document.createElement('style');
-        themeStyle.id = 'zide-skin-theme';
-        themeStyle.textContent = ${JSON.stringify(THEME_FORCE_CSS)};
-        document.head.appendChild(themeStyle);
       }
 
       const MIN = ${JSON.stringify(svgMin)};
