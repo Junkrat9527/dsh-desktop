@@ -535,6 +535,7 @@ if (!gotLock) {
       minHeight: 600,
       backgroundColor: '#131519',
       title: APP_TITLE,
+      icon: path.join(__dirname, 'build', 'icon.png'), // taskbar icon (dev mode; packaged builds embed it in the exe)
       show: false,
       frame: false, // frameless: custom title bar injected into the page
       webPreferences: {
