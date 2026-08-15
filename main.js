@@ -3,7 +3,7 @@
 // IDE theme. No native File/Edit menus.
 'use strict'
 
-const { app, BrowserWindow, Menu, shell, dialog, ipcMain, protocol } = require('electron')
+const { app, BrowserWindow, Menu, Tray, Notification, shell, dialog, ipcMain, protocol } = require('electron')
 const { spawn } = require('node:child_process')
 const http = require('node:http')
 const path = require('node:path')
@@ -473,9 +473,17 @@ function injectChrome(win) {
           return null;
         }
         function isSendButton(el) {
-          if (!el || el.tagName !== 'BUTTON') return false;
-          var label = (el.getAttribute('aria-label') || '').trim();
+          if (!el || el.nodeType !== 1) return false;
+          var b = el.closest ? el.closest('button') : null;
+          if (!b) return false;
+          var label = (b.getAttribute('aria-label') || '').trim();
           return label.indexOf('发送') !== -1 || label.indexOf('Send') !== -1;
+        }
+        function diag(msg) {
+          try {
+            if (window.zide && window.zide.diag) window.zide.diag('BRIDGE: ' + msg);
+            else console.log('BRIDGE: ' + msg);
+          } catch (e) {}
         }
         function findDraftImages() {
           var ta = findTextarea();
@@ -544,11 +552,15 @@ function injectChrome(win) {
           }
         }
         function handleSend(e) {
-          if (bridging || !cfg || cfg.enabled === false) return;
+          if (bridging || !cfg || cfg.enabled === false) {
+            diag('skip: bridging=' + bridging + ' cfg=' + (cfg ? 'yes' : 'no') + ' enabled=' + (cfg && cfg.enabled));
+            return;
+          }
           if (skipNext) { skipNext = false; return; }
           var drafts = findDraftImages();
-          if (!drafts) return;
-          if (inBypass(currentModel())) return;
+          if (!drafts) { diag('no draft images'); return; }
+          diag('intercept, ' + drafts.length + ' draft image(s), model=' + currentModel());
+          if (inBypass(currentModel())) { diag('model in bypass, native send'); return; }
           e.preventDefault();
           e.stopPropagation();
           if (e.stopImmediatePropagation) e.stopImmediatePropagation();
@@ -581,6 +593,7 @@ function injectChrome(win) {
               texts.push(PREFIX + results[i].sha + '] ' + results[i].text);
             }
             if (anyPutFailed) {
+              diag('put failed, releasing native send');
               skipNext = true;
               clickSend();
               return;
@@ -595,6 +608,7 @@ function injectChrome(win) {
             }
             var newText = texts.join('\\n\\n');
             setTextarea(ta, baseText ? baseText + '\\n\\n' + newText : newText);
+            diag('bridged, resending (' + texts.length + ' image(s))');
             skipNext = true;
             setTimeout(clickSend, 120);
           });
@@ -607,7 +621,8 @@ function injectChrome(win) {
           handleSend(e);
         }, true);
         fetch('/zide-img/bridge-config').then(function (r) { return r.ok ? r.json() : null; })
-          .then(function (c) { cfg = c; }).catch(function () { cfg = null; });
+          .then(function (c) { cfg = c; diag('config loaded: ' + (c ? JSON.stringify(c) : 'null')); })
+          .catch(function () { cfg = null; diag('config load failed'); });
       })();
 
       /* ---- self test (protocol + bubble replacement) ---- */
@@ -660,6 +675,160 @@ if (!gotLock) {
   app.quit()
 } else {
   let mainWindow = null
+  let tray = null
+  let isQuitting = false
+  let trayHintShown = false
+
+  // Close-behavior preference: what the close button does, remembered across
+  // sessions when the user checks "记住我的选择".
+  const CLOSE_PREF_FILE = () => path.join(app.getPath('userData'), 'close-preference.json')
+  function readClosePreference() {
+    try { return JSON.parse(fs.readFileSync(CLOSE_PREF_FILE(), 'utf8')) } catch (e) { return null }
+  }
+  function writeClosePreference(pref) {
+    try { fs.writeFileSync(CLOSE_PREF_FILE(), JSON.stringify(pref)) } catch (e) { log('pref write failed:', e && e.message || e) }
+  }
+  function clearClosePreference() {
+    try { fs.unlinkSync(CLOSE_PREF_FILE()) } catch (e) {}
+  }
+
+  // Stop the local dsh server: the child this app spawned, or (when dsh runs
+  // externally) whatever process listens on DSH_URL.
+  function stopDshServer() {
+    return new Promise((resolve) => {
+      if (dshChild && !dshChild.killed) {
+        const child = dshChild
+        dshChild = null
+        child.once('exit', () => resolve())
+        try { child.kill() } catch (e) {}
+        setTimeout(resolve, 1500)
+        return
+      }
+      try {
+        const { execSync } = require('node:child_process')
+        const port = new URL(DSH_URL).port || '3080'
+        const out = execSync('netstat -ano -p tcp', { encoding: 'utf8', windowsHide: true })
+        const pids = new Set()
+        for (const line of out.split(/\r?\n/)) {
+          const m = /LISTENING/.test(line) ? new RegExp(':' + port + '\\s+\\S+\\s+LISTENING\\s+(\\d+)').exec(line) : null
+          if (m) pids.add(m[1])
+        }
+        for (const pid of pids) {
+          if (String(pid) === String(process.pid)) continue
+          try { process.kill(Number(pid)) } catch (e) {}
+        }
+        log('stopDshServer: external pids killed:', JSON.stringify([...pids]))
+        setTimeout(resolve, 1200)
+      } catch (e) {
+        log('stopDshServer error:', e && e.message || e)
+        resolve()
+      }
+    })
+  }
+
+  // Tray menu: restart the local dsh service (kill listener, boot again, reload
+  // the window so the freshly injected host-plugin scripts take effect).
+  async function restartDshServer() {
+    log('tray: restarting dsh server')
+    await stopDshServer()
+    await new Promise((r) => setTimeout(r, 1200))
+    const result = await bootServer()
+    if (result === true) {
+      log('tray: dsh restarted, reloading window')
+      try { mainWindow.webContents.reload() } catch (e) {}
+      try { showMainWindow() } catch (e) {}
+    } else {
+      dialog.showErrorBox('dsh 服务重启失败', '后台 dsh 服务未能启动。\n\n' + DSH_INSTALL_URL)
+    }
+  }
+
+  async function applyCloseAction(action, killDsh) {
+    if (action === 'minimize') {
+      try { mainWindow.hide() } catch (e) {}
+      log('closed to tray')
+      if (!trayHintShown) {
+        trayHintShown = true
+        try {
+          new Notification({ title: 'dsh ZCode IDE', body: '已最小化到系统托盘。点击托盘鲸鱼图标可恢复窗口。' }).show()
+        } catch (e) { log('tray hint notification failed:', e && e.message || e) }
+      }
+      return
+    }
+    log('quit requested, killDsh=' + killDsh)
+    isQuitting = true
+    if (killDsh) {
+      await stopDshServer()
+    } else {
+      // keep the local dsh service running after we exit
+      dshChild = null
+    }
+    app.quit()
+  }
+
+  // The close-button flow: ask (unless a default was remembered), then act.
+  async function handleCloseRequest() {
+    const pref = readClosePreference()
+    if (pref && pref.remember) {
+      log('close: using remembered preference', JSON.stringify(pref))
+      applyCloseAction(pref.action === 'quit' ? 'quit' : 'minimize', !!pref.killDsh)
+      return
+    }
+    let win = mainWindow
+    const result = await dialog.showMessageBox(win, {
+      type: 'question',
+      title: '关闭 dsh ZCode IDE',
+      message: '关闭窗口后的行为？',
+      detail: '最小化到托盘：应用与后台 dsh 服务继续运行，可从托盘鲸鱼图标恢复。\n退出：关闭应用；可选择是否同时关闭后台 dsh 服务。',
+      buttons: ['最小化到托盘', '退出（保留后台 dsh 服务）', '退出并关闭后台 dsh 服务'],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+      checkboxLabel: '记住我的选择，下次关闭时直接执行',
+    })
+    const remember = !!result.checkboxChecked
+    if (result.response === 1 || result.response === 2) {
+      const killDsh = result.response === 2
+      if (remember) writeClosePreference({ action: 'quit', killDsh, remember: true })
+      applyCloseAction('quit', killDsh)
+    } else {
+      if (remember) writeClosePreference({ action: 'minimize', killDsh: false, remember: true })
+      applyCloseAction('minimize', false)
+    }
+  }
+
+  const showMainWindow = () => {
+    if (!mainWindow) return
+    if (mainWindow.isMinimized()) mainWindow.restore()
+    mainWindow.show()
+    mainWindow.focus()
+  }
+
+  const createTray = () => {
+    try {
+      tray = new Tray(path.join(__dirname, 'build', 'icon.png'))
+      tray.setToolTip('dsh ZCode IDE')
+      tray.setContextMenu(Menu.buildFromTemplate([
+        { label: '显示主窗口', click: showMainWindow },
+        { label: '重启后台 dsh 服务', click: () => restartDshServer() },
+        { label: '关闭行为设置…', click: () => {
+            clearClosePreference()
+            log('close preference cleared')
+            dialog.showMessageBox({
+              type: 'info',
+              title: '关闭行为',
+              message: '已恢复询问。下次点击关闭按钮时会再次弹出选择。',
+            })
+          } },
+        { type: 'separator' },
+        { label: '退出 dsh ZCode IDE', click: () => { isQuitting = true; app.quit() } },
+      ]))
+      tray.on('click', showMainWindow)
+      tray.on('double-click', showMainWindow)
+      log('tray created')
+    } catch (e) {
+      log('tray failed:', e && e.message || e)
+    }
+  }
 
   app.on('second-instance', () => {
     if (mainWindow) {
@@ -746,6 +915,19 @@ if (!gotLock) {
     mainWindow.on('maximize', () => mainWindow.webContents.send('zide:maximize-changed', true))
     mainWindow.on('unmaximize', () => mainWindow.webContents.send('zide:maximize-changed', false))
 
+    // Close button (and window close) asks what to do: minimize to tray or
+    // quit (optionally stopping the local dsh service). A remembered default
+    // (close-preference.json) skips the dialog. A real quit path always sets
+    // isQuitting first.
+    mainWindow.on('close', (event) => {
+      if (isQuitting) {
+        log('quitting, window closes')
+        return
+      }
+      event.preventDefault()
+      handleCloseRequest()
+    })
+
     // external links open in the system browser, never in-app
     mainWindow.webContents.setWindowOpenHandler(({ url }) => {
       shell.openExternal(url)
@@ -807,6 +989,8 @@ if (!gotLock) {
     mainWindow.once('ready-to-show', () => { log('ready-to-show'); mainWindow.show() })
     mainWindow.on('closed', () => { log('window closed'); mainWindow = null })
 
+    createTray()
+
     try {
       await mainWindow.loadURL(DSH_URL)
       log('loadURL resolved')
@@ -816,15 +1000,22 @@ if (!gotLock) {
   })
 
   app.on('window-all-closed', () => {
-    log('window-all-closed -> quit')
-    app.quit()
+    // Never quit on close: the app lives in the tray. A real quit always goes
+    // through app.quit() with isQuitting=true (tray menu / before-quit).
+    if (isQuitting) {
+      log('window-all-closed -> quit')
+      app.quit()
+    } else {
+      log('window-all-closed -> staying in tray')
+    }
   })
 
   app.on('before-quit', () => {
     log('before-quit')
-    if (dshChild && !dshChild.killed) {
-      log('stopping spawned dsh server')
-      dshChild.kill()
-    }
+    isQuitting = true
+    if (tray) { try { tray.destroy() } catch (e) {} tray = null }
+    // The local dsh service is only stopped when the user explicitly chose
+    // "退出并关闭后台 dsh 服务" (applyCloseAction already killed it). All
+    // other quit paths leave it running.
   })
 }
